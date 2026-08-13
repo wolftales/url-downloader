@@ -1,0 +1,10 @@
+# Input dumps contain private backer links and discount codes — never commit.
+inputs/
+
+# Downloaded content (large, copyrighted) and its generated metadata.
+downloads/
+
+# Local Claude Code session settings.
+.claude/
+
+.DS_Store
