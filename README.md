@@ -51,6 +51,5 @@ size are skipped.
 - `urldl.py` — the tool
 - `inputs/` — message dumps and URL lists (gitignored: they contain private
   backer links)
-- `downloads/` — fetched files and manifests (gitignored)
-- `gen_readme.py` — generates the Dark Wizard Games catalog README inside
-  `downloads/`
+- `downloads/` — fetched files, manifests, and any per-catalog helper scripts
+  (gitignored)
