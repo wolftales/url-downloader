@@ -20,7 +20,7 @@ def parse(text, hosts=()):
     """Parse text and apply collision suffixes; returns (links, stderr)."""
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        links = urldl.parse_text(text, EXTS, hosts)
+        links = urldl.select_links(urldl.scan_text(text, EXTS)[0], hosts)
     urldl.dedupe_filenames(links, flat=False)
     return links, err.getvalue()
 
@@ -114,6 +114,30 @@ class DedupeTests(unittest.TestCase):
     def test_repeated_url_is_one_link(self):
         self.assertEqual(self.names("https://x.com/m.zip\n" * 3), ["m.zip"])
 
+    def test_same_file_with_a_fresh_signature_is_one_link(self):
+        links, _ = parse("https://x.com/m.zip?X-Amz-Signature=old\n"
+                         "https://x.com/m.zip?X-Amz-Signature=new")
+        self.assertEqual([l.url for l in links],
+                         ["https://x.com/m.zip?X-Amz-Signature=new"])
+
+
+class ShortLinkScanTests(unittest.TestCase):
+    def test_short_links_are_separated_and_labelled(self):
+        files, shorts = urldl.scan_text(
+            "9. City - https://bit.ly/abc\nhttps://notbit.ly/x\n"
+            "https://go.example.com/1", EXTS,
+            urldl.SHORTENERS + ("example.com",))
+        self.assertEqual(files, [])
+        self.assertEqual([(l.url, l.label) for l in shorts],
+                         [("https://bit.ly/abc", "9. City -"),
+                          ("https://go.example.com/1", "https://notbit.ly/x")])
+
+    def test_expiry(self):
+        url = "https://x.com/a.zip?X-Amz-Date=20261108T040000Z&X-Amz-Expires=3600"
+        self.assertEqual(urldl.expiry_of(url).isoformat(),
+                         "2026-11-08T05:00:00+00:00")
+        self.assertIsNone(urldl.expiry_of("https://x.com/a.zip"))
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     BODY = b"x" * 200
@@ -128,10 +152,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.do_GET()
 
     def do_GET(self):
-        self.server.requests.append((self.command, self.path))
         if "missing" in self.path:
+            self.server.requests.append((self.command, self.path))
             self.send_error(404)
             return
+        # /go/<path> redirects to /<path>; /loop redirects to itself
+        if self.path.startswith("/go/") or self.path == "/loop":
+            self.send_response(302)
+            self.send_header("Location", self.path.replace("/go/", "/", 1))
+            self.end_headers()
+            return
+        self.server.requests.append((self.command, self.path))
         body, length = self.BODY, len(self.BODY)
         if self.headers.get("Range"):
             self.send_response(206)
@@ -141,6 +172,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
         if "truncated" in self.path:
             length += 1000
+        if "attachment" in self.path:
+            self.send_header("Content-Disposition",
+                             'attachment; filename="../named.zip"')
         self.send_header("Content-Length", str(length))
         self.end_headers()
         if self.command == "GET":
@@ -216,6 +250,50 @@ class CommandTests(unittest.TestCase):
     def test_verify_size_when_head_is_rejected(self):
         self.assertEqual(self.run_cli(["nohead.zip"], "--verify")[0], 0)
         self.assertEqual(self.manifest()["nohead.zip"]["size"], 200)
+
+    def follow(self, paths, *args):
+        # The test server's own host plays the shortener. /go/ links are the
+        # short ones; everything on the host is followed.
+        return self.run_cli(paths, "--follow", "localhost", *args)
+
+    def test_short_link_is_followed_to_a_file(self):
+        code, _ = self.follow(["go/go/a.zip"], "--download")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["a.zip"])
+        entry = self.manifest()["a.zip"]
+        self.assertTrue(entry["source_url"].endswith("/go/go/a.zip"))
+        self.assertTrue(entry["url"].endswith("/a.zip"))
+
+    def test_short_link_stops_at_the_first_file_hop(self):
+        self.follow(["go/a.zip"], "--verify")
+        self.assertEqual(self.server.requests, [("HEAD", "/a.zip")])
+
+    def test_short_link_to_an_attachment_uses_its_safe_name(self):
+        self.assertEqual(self.follow(["go/attachment"], "--download")[0], 0)
+        self.assertEqual(self.files(), ["named.zip"])
+
+    def test_short_link_to_a_web_page_is_ignored(self):
+        code, _ = self.follow(["go/store", "go/a.zip"], "--download")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.files(), ["a.zip"])
+
+    def test_broken_short_links_fail_the_run(self):
+        for bad in ("missing", "loop"):
+            with self.subTest(bad=bad):
+                code, _ = self.follow([bad, "go/a.zip"], "--download")
+                self.assertEqual(code, 1)
+                self.assertEqual(self.files(), ["a.zip"])
+
+    def test_listing_never_uses_the_network(self):
+        self.follow(["go/a.zip"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_expired_link_is_reported_without_a_request(self):
+        code, out = self.run_cli(
+            ["a.zip?X-Amz-Date=20200101T000000Z&X-Amz-Expires=3600"], "--download")
+        self.assertEqual(code, 1)
+        self.assertIn("expired", out)
+        self.assertEqual(self.server.requests, [])
 
     def test_manifest_when_listing(self):
         path = os.path.join(self.tmp, "new", "m.json")

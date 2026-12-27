@@ -9,6 +9,9 @@ A URL counts as a download if its path ends in a known file extension
 youtube, kickstarter chrome) is ignored. Use --host to additionally
 restrict to certain hosts.
 
+Short links (bit.ly etc.) are followed to the file they point to when
+verifying or downloading. Use --follow for other redirecting hosts.
+
 Stdlib only (no pip install needed).
 
 Typical use:
@@ -43,7 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 # ---------------------------------------------------------------------------
 # Parsing
@@ -67,6 +70,11 @@ MD_LABEL_RE = re.compile(r"\[([^\]]*)\]\($")
 # everything else is noise (web pages). Override with --ext.
 DEFAULT_EXTS = "zip,pdf"
 
+# Hosts whose links only redirect elsewhere. Add more with --follow.
+SHORTENERS = ("bit.ly", "buff.ly", "cutt.ly", "db.tt", "goo.gl", "is.gd",
+              "ow.ly", "rebrand.ly", "t.co", "tiny.cc", "tinyurl.com")
+MAX_REDIRECTS = 10
+
 
 @dataclass
 class Link:
@@ -76,6 +84,7 @@ class Link:
     line_no: int
     vendor: str = ""
     filename: str = ""
+    source_url: str = ""  # the short link this was reached through, if any
     # populated by --verify and --download
     ok: bool | None = None
     status: str = ""
@@ -87,8 +96,14 @@ class Link:
         return self.msg_date.strftime("%Y-%m-%d") if self.msg_date else None
 
     def to_dict(self) -> dict:
-        return {"url": self.url, "label": self.label, "vendor": self.vendor,
+        return {"url": self.url, "source_url": self.source_url,
+                "label": self.label, "vendor": self.vendor,
                 "filename": self.filename, "msg_date": self.date_str}
+
+    def point_to(self, url: str, filename: str = "") -> None:
+        self.url = url
+        self.vendor = vendor_of(url)
+        self.filename = filename or filename_of(url)
 
 
 def parse_message_date(line: str) -> datetime | None:
@@ -147,14 +162,31 @@ def clean_url(raw: str) -> str:
     return url
 
 
-def is_file_link(url: str, exts: tuple[str, ...],
-                 hosts: tuple[str, ...] = ()) -> bool:
+def is_file_link(url: str, exts: tuple[str, ...]) -> bool:
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https"):
-        return False
-    if hosts and not any(h in host_of(url) for h in hosts):
-        return False
-    return parts.path.lower().endswith(exts)
+    return (parts.scheme in ("http", "https")
+            and parts.path.lower().endswith(exts))
+
+
+def host_matches(url: str, hosts: tuple[str, ...]) -> bool:
+    return not hosts or any(h in host_of(url) for h in hosts)
+
+
+def is_short_link(url: str, follow: tuple[str, ...]) -> bool:
+    host = host_of(url)
+    return any(host == h or host.endswith("." + h) for h in follow)
+
+
+def expiry_of(url: str) -> datetime | None:
+    """When a signed S3/R2 link stops working, or None if it isn't signed."""
+    q = {k.lower(): v[-1] for k, v in urllib.parse.parse_qs(
+        urllib.parse.urlsplit(url).query).items()}
+    try:
+        signed = datetime.strptime(q["x-amz-date"], "%Y%m%dT%H%M%SZ")
+        return (signed.replace(tzinfo=timezone.utc)
+                + timedelta(seconds=int(q["x-amz-expires"])))
+    except (KeyError, ValueError, OverflowError):
+        return None
 
 
 def host_of(url: str) -> str:
@@ -191,12 +223,13 @@ def clean_label(text: str) -> str:
     return text.strip(" \t,;|\"'").lstrip(")]").rstrip(":([").strip()
 
 
-def parse_text(text: str, exts: tuple[str, ...],
-               hosts: tuple[str, ...] = ()) -> list[Link]:
-    """Return all file links found in text, minus repeats and superseded ones."""
+def scan_text(text: str, exts: tuple[str, ...],
+              follow: tuple[str, ...] = SHORTENERS) -> tuple[list[Link], list[Link]]:
+    """Return (file links, short links) found in text, in order."""
     cur_date: datetime | None = None
     last_label = ""
-    found: list[Link] = []
+    files: list[Link] = []
+    shorts: list[Link] = []
 
     for i, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
@@ -208,55 +241,67 @@ def parse_text(text: str, exts: tuple[str, ...],
             cur_date = d
             continue
 
-        n_before, prev_end = len(found), 0
+        matched, prev_end = False, 0
         for m in URL_RE.finditer(line):
             before, prev_end = line[prev_end:m.start()], m.end()
             try:
                 url = clean_url(m.group(0))
-                if not is_file_link(url, exts, hosts):
+                short = is_short_link(url, follow)
+                if not short and not is_file_link(url, exts):
                     continue
             except ValueError:  # malformed URL, e.g. "http://[oops"
                 continue
             # Label is the text on the same line before the URL, else the last
             # non-empty text line we saw.
-            found.append(Link(
+            link = Link(
                 url=url,
                 label=clean_label(before) or last_label.rstrip(":").strip(),
                 msg_date=cur_date,
                 line_no=i,
-                vendor=vendor_of(url),
-                filename=filename_of(url),
-            ))
+            )
+            link.point_to(url)
+            (shorts if short else files).append(link)
+            matched = True
         # A line without file links is a candidate label for the next one.
-        last_label = "" if len(found) > n_before else line
+        last_label = "" if matched else line
 
-    links = drop_superseded(found)
+    return files, shorts
+
+
+def select_links(found: list[Link], hosts: tuple[str, ...] = ()) -> list[Link]:
+    """Apply the host filter and drop repeats and superseded links."""
+    links = drop_superseded([l for l in found if host_matches(l.url, hosts)])
     links.sort(key=lambda l: (l.vendor, l.filename.lower()))
     return links
 
 
 def drop_superseded(found: list[Link]) -> list[Link]:
-    """Collapse repeats of a URL, then drop links replaced by a later message.
+    """Collapse repeats of a file, then drop links replaced by a later message.
+
+    Links that differ only in their query are the same file: the query holds
+    access keys and signatures, which change each time a link is copied.
 
     A link is only superseded when another with the same host and filename has
     a strictly later message date. Otherwise there is no evidence that one
     replaces the other, so both are kept."""
-    by_url: dict[str, Link] = {}
+    by_file: dict[tuple[str, str, str], Link] = {}
     for link in found:
-        prev = by_url.get(link.url)
+        file_id = (host_of(link.url), urllib.parse.urlsplit(link.url).path,
+                   link.filename)
+        prev = by_file.get(file_id)
         if prev is None or _newer(link, prev):
-            by_url[link.url] = link
+            by_file[file_id] = link
 
     def key(link: Link) -> tuple[str, str, str]:
         return host_of(link.url), link.vendor, link.filename.lower()
 
     latest: dict[tuple[str, str, str], datetime] = {}
-    for link in by_url.values():
+    for link in by_file.values():
         if link.msg_date:
             latest[key(link)] = max(link.msg_date,
                                     latest.get(key(link), datetime.min))
     kept = []
-    for link in by_url.values():
+    for link in by_file.values():
         if link.msg_date and link.msg_date < latest[key(link)]:
             print(f"note: skipping superseded link for {link.filename} "
                   f"(a newer link with the same name exists): {link.url}",
@@ -304,6 +349,86 @@ def _open(url: str, method: str = "GET", extra: dict | None = None):
     return urllib.request.urlopen(req, timeout=30)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # makes urllib raise HTTPError for 3xx
+
+
+def _next_hop(url: str, method: str) -> tuple[str | None, str]:
+    """Request url once; return (redirect target or None, attachment name)."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
+    try:
+        with opener.open(req, timeout=30) as resp:
+            return None, resp.headers.get_filename() or ""
+    except urllib.error.HTTPError as e:
+        with e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                return urllib.parse.urljoin(url, e.headers["Location"]), ""
+        raise
+
+
+def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
+    """Follow a short link to a file. Sets ok to True (now points at a file),
+    None (leads to a web page) or False (could not be followed).
+
+    Stops at the first hop that is a file link rather than the last one:
+    Dropbox and others redirect onward to temporary, nameless URLs."""
+    link.source_url = url = link.url
+    try:
+        for _ in range(MAX_REDIRECTS):
+            try:
+                target, attachment = _next_hop(url, "HEAD")
+            except urllib.error.HTTPError:  # some servers only answer GET
+                target, attachment = _next_hop(url, "GET")
+            if target is None:
+                name = safe_name(attachment)
+                if name.lower().endswith(exts):
+                    link.point_to(url, name)
+                    link.ok = True
+                return link
+            url = clean_url(target)
+            if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+                return link
+            if is_file_link(url, exts):
+                link.point_to(url)
+                link.ok = True
+                return link
+        raise OSError("too many redirects")
+    except Exception as e:  # noqa: BLE001 - report, don't crash the batch
+        link.ok = False
+        link.status = f"{type(e).__name__}: {e}"
+    return link
+
+
+def follow_all(shorts: list[Link], exts: tuple[str, ...],
+               workers: int) -> tuple[list[Link], int]:
+    """Follow each distinct short link once; return (file links, failures)."""
+    unique: dict[str, Link] = {}
+    for link in shorts:
+        prev = unique.get(link.url)
+        if prev is None or _newer(link, prev):
+            unique[link.url] = link
+    done = run_pool(lambda l: follow_link(l, exts), list(unique.values()),
+                    workers, "follow short links")
+    files = [l for l in done if l.ok]
+    failed = [l for l in done if l.ok is False]
+    for l in failed:
+        print(f"warning: could not follow {l.url}: {l.status}", file=sys.stderr)
+    print(f"Short links: {len(files)} file(s), {len(done)-len(files)-len(failed)} "
+          f"web page(s) ignored, {len(failed)} failed.", file=sys.stderr)
+    for l in files:
+        l.ok = None  # not verified yet
+    return files, len(failed)
+
+
+def check_expiry(url: str) -> None:
+    expires = expiry_of(url)
+    if expires and expires <= datetime.now(timezone.utc):
+        raise OSError(f"link expired {expires.astimezone():%Y-%m-%d %H:%M}; "
+                      "copy a fresh one from the site")
+
+
 def content_length(resp) -> int | None:
     """Full size of the file, also when resp is a partial (Range) response."""
     if resp.status == 206:
@@ -315,6 +440,7 @@ def content_length(resp) -> int | None:
 
 def verify(link: Link) -> Link:
     try:
+        check_expiry(link.url)
         # Prefer HEAD; fall back to a 1-byte GET if the server rejects it.
         try:
             resp = _open(link.url, method="HEAD")
@@ -351,6 +477,7 @@ def download(link: Link, out_dir: str, flat: bool, force: bool) -> Link:
     tmp = dest + ".part"
 
     try:
+        check_expiry(link.url)
         os.makedirs(subdir, exist_ok=True)
         with _open(link.url) as resp:
             total = content_length(resp)
@@ -394,6 +521,8 @@ def cmd_list(links: list[Link], as_json: bool) -> None:
         for l in items:
             print(f"  [{l.date_str or '-' * 10}] {l.filename}")
             print(f"            {l.url}")
+            if l.source_url:
+                print(f"            via {l.source_url}")
     print(f"\nTotal unique files: {len(links)}")
 
 
@@ -414,6 +543,10 @@ def positive_int(value: str) -> int:
     return n
 
 
+def split_csv(value: str) -> tuple[str, ...]:
+    return tuple(v.strip().lower() for v in value.split(",") if v.strip())
+
+
 def read_input(path: str) -> str:
     if path == "-":
         return sys.stdin.buffer.read().decode("utf-8", errors="replace")
@@ -429,9 +562,12 @@ def main(argv=None) -> int:
     p.add_argument("--ext", default=DEFAULT_EXTS,
                    help="comma-separated extensions that count as downloadable "
                         f"files (default: {DEFAULT_EXTS})")
-    p.add_argument("--host", default=None,
+    p.add_argument("--host", default="",
                    help="only keep URLs whose host contains one of these "
                         "comma-separated strings (default: any host)")
+    p.add_argument("--follow", default="", metavar="HOSTS",
+                   help="comma-separated hosts whose links redirect to files, "
+                        "in addition to bit.ly and other common shorteners")
     p.add_argument("--list", action="store_true",
                    help="print the deduped, most-recent list and exit")
     p.add_argument("--json", action="store_true", help="with --list: emit JSON")
@@ -457,19 +593,26 @@ def main(argv=None) -> int:
         print(f"error: cannot read {args.input}: {e.strerror}", file=sys.stderr)
         return 2
 
-    exts = tuple("." + e.strip().lstrip(".").lower()
-                 for e in args.ext.split(",") if e.strip())
-    hosts = tuple(h.strip().lower()
-                  for h in (args.host or "").split(",") if h.strip())
+    exts = tuple("." + e.lstrip(".") for e in split_csv(args.ext))
+    online = args.verify or args.download
 
-    links = parse_text(text, exts, hosts)
+    files, shorts = scan_text(text, exts, SHORTENERS + split_csv(args.follow))
+    follow_failures = 0
+    if shorts and online:
+        followed, follow_failures = follow_all(shorts, exts, args.workers)
+        files += followed
+    elif shorts:
+        print(f"note: {len({l.url for l in shorts})} short link(s) not shown; "
+              "--verify or --download will follow them", file=sys.stderr)
+
+    links = select_links(files, split_csv(args.host))
     if not links:
         print("No downloadable file links found.", file=sys.stderr)
         return 1
     dedupe_filenames(links, args.flat)
 
     # Default action is --list if nothing else specified.
-    if not (args.verify or args.download):
+    if not online:
         cmd_list(links, args.json)
         _maybe_manifest(args, links)
         return 0
@@ -500,7 +643,7 @@ def main(argv=None) -> int:
         print(f"\n{present}/{len(links)} downloaded/present in {args.out}/")
         _maybe_manifest(args, links)
 
-    return 0 if all(l.ok for l in links) else 1
+    return 0 if all(l.ok for l in links) and not follow_failures else 1
 
 
 def _maybe_manifest(args, links) -> None:

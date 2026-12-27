@@ -44,6 +44,7 @@ downloaded.
 | `--download` | download the files |
 | `--ext zip,pdf,epub` | extensions that count as files (default `zip,pdf`) |
 | `--host dropbox.com` | only keep URLs from matching hosts (default: any) |
+| `--follow HOSTS` | also follow links on these redirecting hosts (bit.ly and other common shorteners are built in) |
 | `--out DIR` | where files land (default `./downloads`) |
 | `--flat` | no per-vendor subfolders |
 | `--force` | re-download even if a same-size file exists |
@@ -64,6 +65,15 @@ downloaded.
   with their own `--out`.
 - **Links are found anywhere in a line**, including several per line and links
   inside HTML, markdown, quotes or `<...>`.
+- **Short links are followed** to the file behind them with `--verify` or
+  `--download`; plain listing stays offline and just counts them. The manifest
+  keeps the original in `source_url`. For click-tracking links in emails, name
+  the host: `--follow links.example.com`.
+- **Same file, new signature = one file.** Links that differ only after the `?`
+  are treated as copies of one file, and the last one is used.
+- **Signed links expire.** BackerKit download links last about an hour. Expired
+  ones are reported as such; copy fresh links and re-run, and files you already
+  have are skipped.
 - **Partial downloads are failures.** A file shorter than the server promised is
   discarded and reported, never saved as complete.
 - **Link normalization.** Dropbox share links are rewritten to direct download
