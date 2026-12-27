@@ -5,10 +5,13 @@ import http.server
 import io
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -134,6 +137,55 @@ class ShortLinkScanTests(unittest.TestCase):
                          [("https://bit.ly/abc", "9. City -"),
                           ("https://go.example.com/1", "https://notbit.ly/x")])
 
+    def test_drive_links_become_direct_and_need_looking_up(self):
+        want = ("https://drive.usercontent.google.com/download"
+                "?id=AB_c-1&export=download&confirm=t")
+        for u in ("https://drive.google.com/file/d/AB_c-1/view?usp=sharing",
+                  "https://drive.google.com/open?id=AB_c-1",
+                  "https://drive.google.com/uc?export=download&id=AB_c-1", want):
+            with self.subTest(u=u):
+                files, shorts = urldl.scan_text(u, EXTS)
+                self.assertEqual((files, [l.url for l in shorts]), ([], [want]))
+
+    def test_dropbox_folders_need_looking_up_but_files_do_not(self):
+        base = "https://www.dropbox.com/scl/"
+        files, shorts = urldl.scan_text(
+            f"{base}fo/abc/xyz?rlkey=k&dl=0\n{base}fi/abc/a.zip?rlkey=k&dl=0", EXTS)
+        self.assertEqual([l.url for l in shorts], [f"{base}fo/abc/xyz?rlkey=k&dl=1"])
+        self.assertEqual([l.filename for l in files], ["a.zip"])
+
+    def test_different_drive_files_are_not_merged(self):
+        url = "https://drive.google.com/file/d/{}/view"
+        _, links = urldl.scan_text(url.format("A") + " " + url.format("B"), EXTS)
+        for l in links:
+            l.filename = "same.zip"
+        self.assertEqual(len(urldl.select_links(links)), 2)
+
+    def lookup(self, url, hops):
+        """Follow url with the network replaced by {url: (target, filename)}."""
+        with mock.patch.object(urldl, "_next_hop", lambda u, method: hops[u]):
+            return urldl.follow_link(urldl.Link(url, "", None, 1), EXTS)
+
+    def test_cloud_lookup_keeps_the_lasting_address(self):
+        folder = "https://www.dropbox.com/scl/fo/a/b?dl=1"
+        link = self.lookup("https://bit.ly/x", {
+            "https://bit.ly/x": (folder, ""),
+            folder: ("https://uc1.dl.dropboxusercontent.com/zip/tmp", ""),
+            "https://uc1.dl.dropboxusercontent.com/zip/tmp": (None, "Maps.zip")})
+        self.assertEqual((link.ok, link.url, link.filename, link.source_url),
+                         (True, folder, "Maps.zip", "https://bit.ly/x"))
+
+    def test_cloud_lookup_problems_are_reported(self):
+        drive = urldl.direct_drive_url("https://drive.google.com/open?id=A")
+        link = self.lookup(drive, {drive: (None, "")})
+        self.assertIs(link.ok, False)
+        link = self.lookup(drive, {drive: (None, "song.mp3")})
+        self.assertIsNone(link.ok)
+        self.assertIn("song.mp3", link.status)
+        link = self.lookup("https://drive.google.com/drive/folders/A", {})
+        self.assertIs(link.ok, False)
+        self.assertIn("folders", link.status)
+
     def test_expiry(self):
         url = "https://x.com/a.zip?X-Amz-Date=20261108T040000Z&X-Amz-Expires=3600"
         self.assertEqual(urldl.expiry_of(url).isoformat(),
@@ -240,13 +292,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = body.replace(b"CONTENT", b"CONTEXT", 1)
         if "cutoff" in self.path:
             body = body[:-50]
-        length = len(body)
-        if self.headers.get("Range"):
+        length = full = len(body)
+        etag = self.server.etag
+        self.server.ranges.append(self.headers.get("Range"))
+        m = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+        if m and self.headers.get("If-Range", etag) == etag:
+            start, end = int(m.group(1)), int(m.group(2) or full - 1)
+            if start >= full:
+                self.send_error(416)
+                return
+            body = body[start:end + 1]
+            length = len(body)
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes 0-0/{length}")
-            body, length = body[:1], 1
+            self.send_header("Content-Range", f"bytes {start}-{end}/{full}")
         else:
             self.send_response(200)
+        if "noetag" not in self.path:
+            self.send_header("ETag", etag)
+        if "drop" in self.path and self.server.drops:
+            self.server.drops -= 1
+            body = body[:len(body) // 2]
         if "webpage" in self.path:
             body = b"\n<!DOCTYPE html><html>Please log in</html>"
             length = len(body)
@@ -258,14 +323,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
                              'attachment; filename="../named.zip"')
         self.send_header("Content-Length", str(length))
         self.end_headers()
-        if self.command == "GET":
+        if self.command == "GET" and "slow" in self.path:
+            with contextlib.suppress(ConnectionError):  # client pressed Ctrl-C
+                for i in range(len(body)):
+                    self.wfile.write(body[i:i + 1])
+                    time.sleep(0.05)
+        elif self.command == "GET":
             self.wfile.write(body)
+
+
+class ProgressTests(unittest.TestCase):
+    def test_live_lines_fit_and_show_each_file(self):
+        out = io.StringIO()
+        out.isatty = lambda: True
+        p = urldl.Progress(3, out)
+        a, b = (urldl.Link("u", "", None, 1, filename=n)
+                for n in ("a.zip", "long" * 40 + ".zip"))
+        p.update(a, 50, 100)
+        p.update(b, 5000, None)
+        with mock.patch.object(urldl.shutil, "get_terminal_size",
+                               lambda: os.terminal_size((80, 24))):
+            p.draw()
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(len(l) < 80 for l in lines))
+        self.assertIn("a.zip", lines[0])
+        self.assertIn("50%", lines[0])
+        self.assertIn("0/3 files done, 2 in progress", lines[2])
 
 
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.requests = []
+        self.server.ranges = []
+        self.server.drops = 0
+        self.server.etag = '"v1"'
         patcher = mock.patch.object(urldl, "RETRY_DELAYS", (0, 0))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -294,7 +387,11 @@ class CommandTests(unittest.TestCase):
 
     def files(self):
         return sorted(f for _, _, fs in os.walk(self.tmp) for f in fs
-                      if f not in ("dump.txt", "manifest.json"))
+                      if f not in ("dump.txt", "manifest.json")
+                      and ".part" not in f)
+
+    def leftovers(self):
+        return [f for _, _, fs in os.walk(self.tmp) for f in fs if ".part" in f]
 
     def test_download_then_skip(self):
         self.assertEqual(self.run_cli(["a.zip"], "--download")[0], 0)
@@ -376,6 +473,84 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("skip", out)
         with open(path, "rb") as fh:
             self.assertEqual(fh.read(), Handler.BODY)
+
+    def test_dropped_connection_resumes(self):
+        self.server.drops = 4  # more than the retry limit: each gets further
+        code, out = self.run_cli(["drop.zip"], "--download")
+        self.assertEqual(code, 0)
+        self.assertIn("resumed at", out)
+        self.assertEqual(self.server.ranges[0], None)
+        self.assertTrue(all(self.server.ranges[1:]))
+        with open(os.path.join(self.out, "drop.zip"), "rb") as fh:
+            self.assertEqual(fh.read(), Handler.BODY)
+        self.assertEqual(self.leftovers(), [])
+
+    def partial_run(self, name):
+        self.server.drops = 99
+        with mock.patch.object(urldl, "RETRY_DELAYS", ()), \
+                mock.patch.object(urldl, "is_transient", lambda e: False):
+            self.assertEqual(self.run_cli([name], "--download")[0], 1)
+        self.assertEqual(self.files(), [])
+        self.server.drops = 0
+        self.server.ranges.clear()
+
+    def test_later_run_resumes_even_with_a_fresh_signature(self):
+        self.partial_run("drop.zip?sig=old")
+        code, out = self.run_cli(["drop.zip?sig=new"], "--download")
+        self.assertEqual(code, 0)
+        self.assertIn("resumed at", out)
+        self.assertEqual(self.server.ranges,
+                         [f"bytes={len(Handler.BODY) // 2}-"])
+
+    def test_no_resume_when_it_would_not_be_safe(self):
+        def changed():
+            self.server.etag = '"v2"'
+        for name, later, change in (
+                ("drop.zip", "drop.zip", changed),              # new version
+                ("1/drop.zip", "2/drop.zip", lambda: None),     # other file
+                ("noetag-drop.zip", "noetag-drop.zip", lambda: None)):
+            with self.subTest(name=name):
+                self.partial_run(name)
+                change()
+                code, out = self.run_cli([later], "--download", "--force")
+                self.assertEqual(code, 0)
+                self.assertNotIn("resumed", out)
+                self.assertEqual(self.leftovers(), [])
+                os.remove(os.path.join(self.out, self.files()[0]))
+
+    def test_ctrl_c_stops_quickly_and_the_next_run_resumes(self):
+        url = f"http://localhost:{self.server.server_port}/slow.zip"
+        cmd = [sys.executable, urldl.__file__, "-", "--download", "--out", self.out]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc.stdin.write(url.encode())
+        proc.stdin.close()
+        part = os.path.join(self.out, "slow.zip.part")
+        deadline = time.monotonic() + 10
+        while not os.path.exists(part) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGINT)
+        self.assertEqual(proc.wait(timeout=30), 130)
+        self.assertIn(b"Run the same command again", proc.stderr.read())
+        proc.stdout.close()
+        proc.stderr.close()
+        self.assertGreater(os.path.getsize(part), 0)
+        res = subprocess.run(cmd, input=url.encode(), capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(b"resumed at", res.stdout)
+
+    def test_expired_link_to_a_file_we_have_is_not_a_failure(self):
+        self.run_cli(["a.zip"], "--download")
+        expired = "a.zip?X-Amz-Date=20200101T000000Z&X-Amz-Expires=3600"
+        self.server.requests.clear()
+        code, out = self.run_cli([expired], "--download")
+        self.assertEqual(code, 0)
+        self.assertIn("already have it", out)
+        self.assertEqual(self.server.requests, [])
+        with open(os.path.join(self.out, "a.zip"), "wb") as fh:
+            fh.write(b"junk")
+        self.assertEqual(self.run_cli([expired], "--download")[0], 1)
 
     def test_default_folder_is_named_after_the_input(self):
         dump = os.path.join(self.tmp, "wyrd.txt")

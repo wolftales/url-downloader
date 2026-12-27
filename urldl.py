@@ -9,8 +9,10 @@ A URL counts as a download if its path ends in a known file extension
 youtube, kickstarter chrome) is ignored. Use --host to additionally
 restrict to certain hosts.
 
-Short links (bit.ly etc.) are followed to the file they point to when
-verifying or downloading. Use --follow for other redirecting hosts.
+Short links (bit.ly etc.), Google Drive files and Dropbox folders are looked up
+when verifying or downloading. Use --follow for other redirecting hosts.
+
+Interrupted downloads resume: run the same command again.
 
 Stdlib only (no pip install needed).
 
@@ -34,7 +36,8 @@ Typical use:
     # Widen the extension filter, restrict hosts, change output dir
     python3 urldl.py dump.txt --download --ext zip,pdf,epub --host dropbox.com --out /path/to/dir
 
-Exit status: 0 = success, 1 = nothing found or some links failed, 2 = bad usage.
+Exit status: 0 = success, 1 = nothing found or some links failed, 2 = bad usage,
+130 = stopped with Ctrl-C.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -86,6 +90,7 @@ DEFAULT_EXTS = "zip,pdf"
 SHORTENERS = ("bit.ly", "buff.ly", "cutt.ly", "db.tt", "goo.gl", "is.gd",
               "ow.ly", "rebrand.ly", "t.co", "tiny.cc", "tinyurl.com")
 MAX_REDIRECTS = 10
+DRIVE_FILE_HOST = "drive.usercontent.google.com"
 
 
 @dataclass
@@ -155,8 +160,11 @@ def trim_url(raw: str) -> str:
 def clean_url(raw: str) -> str:
     """Strip trailing junk and normalise share links to direct download."""
     url = trim_url(raw).replace("&amp;", "&")  # links copied from HTML source
+    drive_url = direct_drive_url(url)
+    if drive_url:
+        return drive_url
     # Rewrite dropbox ?dl=0 to ?dl=1 so it downloads the file directly.
-    if "dropbox.com" in url:
+    if host_of(url) == "dropbox.com":
         parts = urllib.parse.urlsplit(url)
         q = urllib.parse.parse_qs(parts.query)
         q["dl"] = ["1"]
@@ -172,6 +180,50 @@ def clean_url(raw: str) -> str:
                 (parts.scheme, endpoint, f"/{bucket}{parts.path}",
                  parts.query, parts.fragment))
     return url
+
+
+def direct_drive_url(url: str) -> str | None:
+    """The direct download address for any form of Google Drive file link."""
+    parts = urllib.parse.urlsplit(url)
+    if host_of(url) not in ("drive.google.com", "docs.google.com",
+                            DRIVE_FILE_HOST):
+        return None
+    q = urllib.parse.parse_qs(parts.query)
+    m = re.match(r"/file/(?:u/\d+/)?d/([\w-]+)", parts.path)
+    if m:
+        file_id = m.group(1)
+    elif re.fullmatch(r"(?:/u/\d+)?/(?:open|uc|download)", parts.path) and "id" in q:
+        file_id = q["id"][-1]
+    else:
+        return None
+    # confirm=t answers the "too large to scan for viruses" page.
+    params = {"id": file_id, "export": "download", "confirm": "t"}
+    if "resourcekey" in q:
+        params["resourcekey"] = q["resourcekey"][-1]
+    return f"https://{DRIVE_FILE_HOST}/download?{urllib.parse.urlencode(params)}"
+
+
+def is_drive_folder(url: str) -> bool:
+    return host_of(url) == "drive.google.com" and "/folders/" in url
+
+
+def is_cloud_link(url: str) -> bool:
+    """A Drive file or Dropbox folder: downloadable, but the name is only known
+    by asking the server."""
+    path = urllib.parse.urlsplit(url).path
+    host = host_of(url)
+    return host == DRIVE_FILE_HOST or is_drive_folder(url) or (
+        host == "dropbox.com" and path.startswith(("/scl/fo/", "/sh/")))
+
+
+def file_key(url: str) -> str:
+    """Identifies the file behind a link. The query is left out because it holds
+    access keys and signatures, which change each time a link is copied."""
+    parts = urllib.parse.urlsplit(url)
+    key = host_of(url) + parts.path
+    if host_of(url) == DRIVE_FILE_HOST:
+        key += "?id=" + urllib.parse.parse_qs(parts.query).get("id", [""])[-1]
+    return key
 
 
 def is_file_link(url: str, exts: tuple[str, ...]) -> bool:
@@ -338,7 +390,8 @@ def html_to_text(html: str) -> str:
 
 def scan_text(text: str, exts: tuple[str, ...],
               follow: tuple[str, ...] = SHORTENERS) -> tuple[list[Link], list[Link]]:
-    """Return (file links, short links) found in text, in order."""
+    """Return (file links, links to look up) found in text, in order. The
+    second are short links and cloud links, whose filename isn't in the URL."""
     cur_date: datetime | None = None
     last_label = ""
     files: list[Link] = []
@@ -359,8 +412,10 @@ def scan_text(text: str, exts: tuple[str, ...],
             before, prev_end = line[prev_end:m.start()], m.end()
             try:
                 url = clean_url(m.group(0))
-                short = is_short_link(url, follow)
-                if not short and not is_file_link(url, exts):
+                is_file = is_file_link(url, exts)
+                short = is_short_link(url, follow) or (
+                    is_cloud_link(url) and not is_file)
+                if not short and not is_file:
                     continue
             except ValueError:  # malformed URL, e.g. "http://[oops"
                 continue
@@ -391,16 +446,14 @@ def select_links(found: list[Link], hosts: tuple[str, ...] = ()) -> list[Link]:
 def drop_superseded(found: list[Link]) -> list[Link]:
     """Collapse repeats of a file, then drop links replaced by a later message.
 
-    Links that differ only in their query are the same file: the query holds
-    access keys and signatures, which change each time a link is copied.
+    See file_key() for what counts as the same file.
 
     A link is only superseded when another with the same host and filename has
     a strictly later message date. Otherwise there is no evidence that one
     replaces the other, so both are kept."""
-    by_file: dict[tuple[str, str, str], Link] = {}
+    by_file: dict[tuple[str, str], Link] = {}
     for link in found:
-        file_id = (host_of(link.url), urllib.parse.urlsplit(link.url).path,
-                   link.filename)
+        file_id = (file_key(link.url), link.filename)
         prev = by_file.get(file_id)
         if prev and prev.url == link.url and prev.msg_date == link.msg_date:
             continue  # exact repeat: the first mention has the best label
@@ -457,6 +510,11 @@ UA = "Mozilla/5.0 (urldl; +stdlib urllib)"
 
 
 RETRY_DELAYS = (1, 4)  # seconds to wait before the 2nd and 3rd attempts
+STOP = threading.Event()  # set on Ctrl-C so running transfers end promptly
+
+
+class Stopped(Exception):
+    pass
 
 
 class BadLink(Exception):
@@ -513,19 +571,27 @@ def is_transient(e: Exception) -> bool:
                           socket.timeout, http.client.HTTPException))
 
 
-def with_retries(fn):
-    for delay in RETRY_DELAYS:
+def with_retries(fn, progressed=lambda: False):
+    """Call fn, retrying temporary failures. Attempts that got further than any
+    before (progressed) don't use up the retries."""
+    tries = 0
+    while True:
         try:
             return fn()
         except Exception as e:  # noqa: BLE001 - re-raised unless transient
             if not is_transient(e):
                 raise
-        time.sleep(delay)
-    return fn()
+            if progressed():
+                tries = 0
+            if tries >= len(RETRY_DELAYS):
+                raise
+        if STOP.wait(RETRY_DELAYS[tries]):
+            raise Stopped("stopped")
+        tries += 1
 
 
 def describe(e: Exception) -> str:
-    return str(e) if isinstance(e, (BadLink, IncompleteDownload)) \
+    return str(e) if isinstance(e, (BadLink, IncompleteDownload, Stopped)) \
         else f"{type(e).__name__}: {e}"
 
 
@@ -569,15 +635,28 @@ def _next_hop(url: str, method: str) -> tuple[str | None, str]:
         raise
 
 
-def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
-    """Follow a short link to a file. Sets ok to True (now points at a file),
-    None (leads to a web page) or False (could not be followed).
+def decode_header_name(name: str) -> str:
+    try:  # many servers send raw UTF-8, which http.client reads as latin-1
+        return name.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return name
 
-    Stops at the first hop that is a file link rather than the last one:
+
+def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
+    """Look up a short or cloud link. Sets ok to True (now points at a file),
+    None (leads to something we don't want) or False (could not be followed).
+
+    Keeps the first URL that identifies the file rather than the last one:
     Dropbox and others redirect onward to temporary, nameless URLs."""
-    link.source_url = url = link.url
+    start = url = link.url
+    cloud = ""
     try:
         for _ in range(MAX_REDIRECTS):
+            if is_drive_folder(url):
+                raise BadLink("Google Drive folders aren't supported; open it "
+                              "and copy the links of the files inside")
+            if not cloud and is_cloud_link(url):
+                cloud = url
             try:
                 target, attachment = with_retries(
                     lambda: _next_hop(url, "HEAD"))
@@ -585,41 +664,56 @@ def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
                 target, attachment = with_retries(
                     lambda: _next_hop(url, "GET"))
             if target is None:
-                name = safe_name(attachment)
+                name = safe_name(decode_header_name(attachment))
                 if name.lower().endswith(exts):
-                    link.point_to(url, name)
+                    link.point_to(cloud or url, name)
                     link.ok = True
-                return link
+                elif cloud and name:
+                    link.status = f"{name} is not a wanted type (see --ext)"
+                elif cloud:
+                    raise BadLink(WEB_PAGE)
+                break
             url = clean_url(target)
             if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-                return link
-            if is_file_link(url, exts):
+                break
+            if not cloud and is_file_link(url, exts):
                 link.point_to(url)
                 link.ok = True
-                return link
-        raise OSError("too many redirects")
+                break
+        else:
+            raise BadLink("too many redirects")
+        if link.url != start:
+            link.source_url = start
     except Exception as e:  # noqa: BLE001 - report, don't crash the batch
         link.ok = False
         link.status = describe(e)
     return link
 
 
-def follow_all(shorts: list[Link], exts: tuple[str, ...],
-               workers: int) -> tuple[list[Link], int]:
-    """Follow each distinct short link once; return (file links, failures)."""
+def unique_links(links: list[Link]) -> list[Link]:
     unique: dict[str, Link] = {}
-    for link in shorts:
+    for link in links:
         prev = unique.get(link.url)
         if prev is None or _newer(link, prev):
             unique[link.url] = link
-    done = run_pool(lambda l: follow_link(l, exts), list(unique.values()),
-                    workers, "follow short links")
+    return list(unique.values())
+
+
+def follow_all(shorts: list[Link], exts: tuple[str, ...],
+               workers: int) -> tuple[list[Link], int]:
+    """Look up each distinct link once; return (file links, failures)."""
+    done = run_pool(lambda l: follow_link(l, exts), unique_links(shorts),
+                    workers, "look up links")
     files = [l for l in done if l.ok]
     failed = [l for l in done if l.ok is False]
     for l in failed:
         print(f"warning: could not follow {l.url}: {l.status}", file=sys.stderr)
-    print(f"Short links: {len(files)} file(s), {len(done)-len(files)-len(failed)} "
-          f"web page(s) ignored, {len(failed)} failed.", file=sys.stderr)
+    for l in done:
+        if l.ok is None and l.status:
+            print(f"note: skipped {l.url}: {l.status}", file=sys.stderr)
+    print(f"Looked up {len(done)} link(s): {len(files)} file(s), "
+          f"{len(done)-len(files)-len(failed)} ignored, {len(failed)} failed.",
+          file=sys.stderr)
     for l in files:
         l.ok = None  # not verified yet
     return files, len(failed)
@@ -679,45 +773,226 @@ def human(n: int | None) -> str:
     return f"{size:.1f}GB"
 
 
-def download(link: Link, folder: str, force: bool) -> Link:
+class Progress:
+    """Live per-file progress on a terminal, or a periodic line in a log."""
+
+    LOG_EVERY = 15  # seconds
+
+    def __init__(self, total_files: int, stream=None) -> None:
+        self.stream = stream or sys.stderr
+        self.live = self.stream.isatty()
+        self.total_files = total_files
+        self.finished = 0
+        self.lock = threading.Lock()
+        self.active: dict[int, dict] = {}
+        self.lines = 0
+        self.last_log = time.monotonic()
+
+    def update(self, link: Link, done: int, total: int | None,
+               note: str = "") -> None:
+        now = time.monotonic()
+        with self.lock:
+            a = self.active.setdefault(
+                id(link), {"name": link.filename, "samples": [(now, done)]})
+            a.update(done=done, total=total, note=note)
+            samples = a["samples"]
+            if done < samples[-1][1]:  # started over
+                samples[:] = [(now, done)]
+            elif now - samples[-1][0] >= 0.25:
+                samples.append((now, done))
+                while now - samples[0][0] > 5 and len(samples) > 2:
+                    samples.pop(0)
+
+    @staticmethod
+    def _speed(a: dict, now: float) -> float:
+        t0, d0 = a["samples"][0]
+        return (a["done"] - d0) / (now - t0) if now - t0 >= 0.5 else 0.0
+
+    def _line(self, a: dict, now: float, width: int) -> str:
+        done, total, speed = a["done"], a["total"], self._speed(a, now)
+        if total:
+            filled = min(20, 20 * done // total)
+            stats = (f"[{'#' * filled}{'.' * (20 - filled)}] "
+                     f"{100 * done // total:>3}%  {human(done)} of {human(total)}")
+        else:
+            stats = human(done)
+        if a["note"]:
+            stats += f"  {a['note']}"
+        elif speed:
+            stats += f"  {human(int(speed))}/s"
+            if total:
+                left = int((total - done) / speed)
+                stats += f"  {left // 60}:{left % 60:02d} left"
+        room = max(10, width - len(stats) - 5)
+        name = a["name"]
+        if len(name) > room:
+            name = name[:room - 3] + "..."
+        return f"  {name}  {stats}"[:width - 1]
+
+    def clear(self) -> None:
+        if self.lines:
+            self.stream.write(f"\x1b[{self.lines}A\x1b[J")
+            self.lines = 0
+            self.stream.flush()
+
+    def draw(self) -> None:
+        now = time.monotonic()
+        with self.lock:
+            active = [dict(a, samples=list(a["samples"]))
+                      for a in self.active.values()]
+        speed = sum(self._speed(a, now) for a in active)
+        summary = (f"{self.finished}/{self.total_files} files done, "
+                   f"{len(active)} in progress, {human(int(speed))}/s")
+        if self.live:
+            width = shutil.get_terminal_size().columns
+            lines = [self._line(a, now, width) for a in active]
+            lines.append(summary[:width - 1])
+            self.clear()
+            self.stream.write("\n".join(lines) + "\n")
+            self.stream.flush()
+            self.lines = len(lines)
+        elif now - self.last_log >= self.LOG_EVERY:
+            self.last_log = now
+            print(summary, file=self.stream, flush=True)
+
+    def finish(self, link: Link) -> None:
+        with self.lock:
+            self.active.pop(id(link), None)
+        self.finished += 1
+        self.clear()
+        print(f"{link.status:<28} {link.filename}", flush=True)
+
+
+def load_resume_point(tmp: str, meta: str, url: str) -> tuple[int, dict]:
+    """How much of url is already in tmp, and what it was when we got it."""
+    try:
+        with open(meta, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        size = os.path.getsize(tmp)
+        if (saved["key"] == file_key(url) and saved["validator"]
+                and 0 < size < saved["total"]):
+            return size, saved
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 0, {}
+
+
+def download(link: Link, folder: str, force: bool,
+             progress: Progress | None = None) -> Link:
     dest = os.path.join(folder, link.filename)
     tmp = dest + ".part"
+    meta = tmp + ".json"  # lets a later run tell whether it can resume tmp
+    resumed_at = furthest = 0
+
+    def discard_partial() -> None:
+        for path in (tmp, meta):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def report(done: int, total: int | None, note: str = "") -> None:
+        if progress:
+            progress.update(link, done, total, note)
+
+    def have_file() -> bool:
+        return not force and os.path.exists(dest)
 
     def attempt() -> None:
-        check_expiry(link.url)
-        with _open(link.url) as resp:
+        nonlocal resumed_at
+        try:
+            check_expiry(link.url)
+        except BadLink:
+            if have_file() and is_intact(dest, link.filename):
+                link.size = os.path.getsize(dest)
+                link.status = (f"skip (already have it, {human(link.size)}; "
+                               "link has expired)")
+                return
+            raise
+        offset, saved = load_resume_point(tmp, meta, link.url)
+        report(offset, saved.get("total"), "connecting")
+        try:
+            # If-Range: send the rest only if the file hasn't changed.
+            resp = _open(link.url, extra={
+                "Range": f"bytes={offset}-",
+                "If-Range": saved["validator"]} if offset else None)
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and offset:
+                e.close()
+                discard_partial()
+                raise IncompleteDownload("could not resume") from e
+            raise
+        with resp:
             total = content_length(resp)
+            if offset and resp.status == 206:
+                got = resp.headers.get("Content-Range", "")
+                if not got.startswith(f"bytes {offset}-") or total != saved["total"]:
+                    discard_partial()
+                    raise IncompleteDownload("could not resume")
+            else:
+                offset = 0
             link.last_modified = resp.headers.get("Last-Modified", "")
-            first = resp.read(1 << 16)
-            if (is_web_page(first, resp.headers.get_content_type())
-                    and not expects_web_page(link)):
+            chunk = resp.read(128)  # enough to recognise a web page
+            if (offset == 0 and not expects_web_page(link)
+                    and is_web_page(chunk, resp.headers.get_content_type())):
                 raise BadLink(WEB_PAGE)
-            if (not force and total is not None and os.path.exists(dest)
+            if (have_file() and total is not None
                     and os.path.getsize(dest) == total
                     and is_intact(dest, link.filename)):
+                discard_partial()
                 link.size = total
                 link.status = f"skip (exists, {human(total)})"
                 return
-            try:
-                with open(tmp, "wb") as out:
-                    out.write(first)
-                    shutil.copyfileobj(resp, out, 1 << 16)
-                size = os.path.getsize(tmp)
-                if total is not None and size != total:
-                    raise IncompleteDownload(
-                        f"incomplete download: got {size} of {total} bytes")
-                check_contents(tmp, link.filename)
-                os.replace(tmp, dest)
-            finally:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
+            if offset == 0:
+                discard_partial()
+                etag = resp.headers.get("ETag", "")
+                validator = etag if etag.startswith('"') else link.last_modified
+                if validator and total:
+                    with open(meta, "w", encoding="utf-8") as fh:
+                        json.dump({"key": file_key(link.url), "total": total,
+                                   "validator": validator}, fh)
+            resumed_at = offset
+            size = offset
+            with open(tmp, "ab" if offset else "wb") as out:
+                while chunk:
+                    out.write(chunk)
+                    size += len(chunk)
+                    report(size, total)
+                    if STOP.is_set():
+                        raise Stopped("stopped")
+                    # read1 returns what has arrived instead of waiting for
+                    # a full block, so slow transfers show progress.
+                    chunk = resp.read1(1 << 16)
+        if total is not None and size != total:
+            if size > total:
+                discard_partial()
+            raise IncompleteDownload(
+                f"incomplete download: got {size} of {total} bytes")
+        report(size, total, "checking")
+        try:
+            check_contents(tmp, link.filename)
+        except DamagedFile:
+            discard_partial()
+            raise
+        os.replace(tmp, dest)
+        discard_partial()
         link.size = size
-        link.status = f"ok ({human(size)})"
+        link.status = f"ok ({human(size)}" + (
+            f", resumed at {human(resumed_at)})" if resumed_at else ")")
+
+    def progressed() -> bool:
+        nonlocal furthest
+        size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        better, furthest = size > furthest, max(size, furthest)
+        return better
 
     try:
+        if STOP.is_set():
+            raise Stopped("stopped")
         os.makedirs(folder, exist_ok=True)
-        with_retries(attempt)
+        with_retries(attempt, progressed)
         link.ok = True
+    except Stopped:
+        link.ok = None
+        link.status = "stopped"
     except Exception as e:  # noqa: BLE001 - report, don't crash the batch
         link.ok = False
         link.status = f"FAIL {describe(e)}"
@@ -745,13 +1020,36 @@ def cmd_list(links: list[Link], as_json: bool) -> None:
     print(f"\nTotal unique files: {len(links)}")
 
 
-def run_pool(fn, links, workers, label):
-    """Run fn over links in parallel; results come back in input order."""
+def run_pool(fn, links, workers, label="", progress: Progress | None = None):
+    """Run fn over links in parallel; results come back in input order. On
+    Ctrl-C, stops the running ones and re-raises KeyboardInterrupt."""
+    STOP.clear()
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(fn, l) for l in links]
-        for i, _ in enumerate(concurrent.futures.as_completed(futs), 1):
-            print(f"\r{label}: {i}/{len(links)}", end="", file=sys.stderr, flush=True)
-    print("", file=sys.stderr)
+        futs = {ex.submit(fn, l): l for l in links}
+        pending = set(futs)
+        try:
+            while pending:
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=0.25,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                if progress:
+                    for f in done:
+                        progress.finish(futs[f])
+                    if pending:
+                        progress.draw()
+                elif done:
+                    print(f"\r{label}: {len(links)-len(pending)}/{len(links)}",
+                          end="", file=sys.stderr, flush=True)
+        except KeyboardInterrupt:
+            STOP.set()
+            for f in pending:
+                f.cancel()
+            raise
+        finally:
+            if progress:
+                progress.clear()
+            else:
+                print("", file=sys.stderr)
     return [f.result() for f in futs]
 
 
@@ -798,6 +1096,15 @@ def read_input(path: str) -> str:
 
 
 def main(argv=None) -> int:
+    try:
+        return run(argv)
+    except KeyboardInterrupt:
+        print("\nStopped. Run the same command again to pick up where it left "
+              "off.", file=sys.stderr)
+        return 130
+
+
+def run(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("input", nargs="?", help="message dump, URL list or saved web "
@@ -857,13 +1164,21 @@ def main(argv=None) -> int:
         followed, follow_failures = follow_all(shorts, exts, args.workers)
         files += followed
     elif shorts:
-        print(f"note: {len({l.url for l in shorts})} short link(s) not shown; "
-              "--verify or --download will follow them", file=sys.stderr)
+        waiting = unique_links(shorts)
+        print(f"note: {len(waiting)} link(s) need looking up; --verify or "
+              "--download will do that:", file=sys.stderr)
+        for l in waiting:
+            print(f"  {l.label + ': ' if l.label else ''}{l.url}", file=sys.stderr)
 
     links = select_links(files, split_csv(args.host))
     if not links:
-        explain_nothing_found(text)
-        return 1
+        if not shorts:
+            explain_nothing_found(text)
+        elif online:
+            print("No files to download.", file=sys.stderr)
+        elif args.json:
+            print("[]")
+        return 1 if online or not shorts else 0
     dedupe_filenames(links, args.by_vendor)
 
     # Default action is --list if nothing else specified.
@@ -893,12 +1208,18 @@ def main(argv=None) -> int:
         def folder(l: Link) -> str:
             return os.path.join(args.out, l.vendor) if args.by_vendor else args.out
 
-        run_pool(lambda l: download(l, folder(l), args.force),
-                 todo, args.workers, "download")
-        for l in todo:
-            print(f"{l.status:<28} {l.filename}")
+        progress = Progress(len(todo))
+        try:
+            run_pool(lambda l: download(l, folder(l), args.force, progress),
+                     todo, args.workers, progress=progress)
+        except KeyboardInterrupt:
+            _maybe_manifest(args, links)
+            raise
         present = sum(1 for l in links if l.ok)
         print(f"\n{present}/{len(links)} downloaded/present in {args.out}/")
+        for l in links:
+            if not l.ok:
+                print(f"  not downloaded: {l.filename}: {l.status}")
         _maybe_manifest(args, links)
 
     return 0 if all(l.ok for l in links) and not follow_failures else 1
