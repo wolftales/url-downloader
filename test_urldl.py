@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 import urldl
 
@@ -21,7 +22,7 @@ def parse(text, hosts=()):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         links = urldl.select_links(urldl.scan_text(text, EXTS)[0], hosts)
-    urldl.dedupe_filenames(links, flat=False)
+    urldl.dedupe_filenames(links, by_vendor=True)
     return links, err.getvalue()
 
 
@@ -139,6 +140,65 @@ class ShortLinkScanTests(unittest.TestCase):
         self.assertIsNone(urldl.expiry_of("https://x.com/a.zip"))
 
 
+PAGE = """<!DOCTYPE html><html><head><title>Digital Downloads</title></head>
+<body><div>December 26, 2026</div><table>
+<tr><td>Dark Devilry</td><td><a class="btn" href="https://r2.example.com/k/dd.zip?a=1&amp;b=2">
+  <svg></svg> download</a></td></tr>
+<tr><td>Dark Mythos [PDF]</td><td><button data-url="https://r2.example.com/k/dm.pdf">download</button></td></tr>
+<tr><td>Dark Visions</td><td><a href="/files/dv.zip">download</a></td></tr>
+</table><img src="https://r2.example.com/logo.zip">
+<script>var x = {"u":"https:\\/\\/r2.example.com\\/k\\/js.zip?a=1\\u0026b=2"};</script>
+</body></html>"""
+
+
+class WebPageInputTests(unittest.TestCase):
+    def links(self, html):
+        self.assertRegex(html, urldl.HTML_RE)
+        return {l.filename: l for l in parse(urldl.html_to_text(html))[0]}
+
+    def test_links_buttons_and_script_data(self):
+        links = self.links(PAGE)
+        self.assertEqual(sorted(links), ["dd.zip", "dm.pdf", "js.zip"])
+        self.assertEqual(links["dd.zip"].url,
+                         "https://r2.example.com/k/dd.zip?a=1&b=2")
+        self.assertEqual(links["js.zip"].url,
+                         "https://r2.example.com/k/js.zip?a=1&b=2")
+        self.assertEqual(links["dd.zip"].label, "Dark Devilry")
+        self.assertEqual(links["dm.pdf"].label, "Dark Mythos [PDF]")
+        self.assertEqual(links["dd.zip"].date_str, "2026-12-26")
+
+    def test_relative_links_use_the_saved_page_address(self):
+        links = self.links("<!-- saved from url=(0021)https://shop.com/me -->"
+                           + PAGE)
+        self.assertEqual(links["dv.zip"].url, "https://shop.com/files/dv.zip")
+
+    def test_link_text_becomes_the_label(self):
+        links = self.links('<p>x</p><a href="https://x.com/a.zip">The <b>Map</b></a>')
+        self.assertEqual(links["a.zip"].label, "The Map")
+
+    def test_plain_links_survive_in_mixed_text(self):
+        links = self.links("<b>hi</b><p>a</p>\n<https://x.com/a.zip>\nhttps://x.com/b.zip")
+        self.assertEqual(sorted(links), ["a.zip", "b.zip"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_clipboard_prefers_the_web_version(self):
+        def run(html):
+            def fake(cmd, **kwargs):
+                out = (b"\xc2\xabdata HTML" + PAGE.encode().hex().upper().encode()
+                       + b"\xc2\xbb\n") if html else b""
+                return mock.Mock(stdout=out if cmd[0] == "osascript" else b"plain")
+            with mock.patch.object(urldl.subprocess, "run", fake):
+                return urldl.read_clipboard()
+        self.assertEqual(run(True), PAGE)
+        self.assertEqual(run(False), "plain")
+
+    def test_buttons_without_addresses_are_explained(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            urldl.explain_nothing_found("Title\n download\nOther\n download\n")
+        self.assertIn("2 \"download\" button(s)", err.getvalue())
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     BODY = b"x" * 200
 
@@ -163,6 +223,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.server.requests.append((self.command, self.path))
+        if "flaky" in self.path and len(self.server.requests) < 3:
+            self.send_error(503)
+            return
         body, length = self.BODY, len(self.BODY)
         if self.headers.get("Range"):
             self.send_response(206)
@@ -170,6 +233,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body, length = body[:1], 1
         else:
             self.send_response(200)
+        if "webpage" in self.path:
+            body = b"\n<!DOCTYPE html><html>Please log in</html>"
+            length = len(body)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
         if "truncated" in self.path:
             length += 1000
         if "attachment" in self.path:
@@ -185,6 +252,9 @@ class CommandTests(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.requests = []
+        patcher = mock.patch.object(urldl, "RETRY_DELAYS", (0, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -215,15 +285,15 @@ class CommandTests(unittest.TestCase):
     def test_download_then_skip(self):
         self.assertEqual(self.run_cli(["a.zip"], "--download")[0], 0)
         self.assertTrue(os.path.isfile(
-            os.path.join(self.out, "localhost", "a.zip")))
+            os.path.join(self.out, "a.zip")))
         code, out = self.run_cli(["a.zip"], "--download")
         self.assertEqual(code, 0)
         self.assertIn("skip", out)
 
     def test_traversal_stays_inside_output(self):
-        self.run_cli(["..%2F..%2F..%2Fevil.zip"], "--download")
+        self.run_cli(["..%2F..%2Fevil.zip"], "--download")
         self.assertTrue(os.path.isfile(
-            os.path.join(self.out, "localhost", "evil.zip")))
+            os.path.join(self.out, "evil.zip")))
 
     def test_truncated_download_fails_and_leaves_nothing(self):
         code, out = self.run_cli(["truncated.zip"], "--download")
@@ -250,6 +320,40 @@ class CommandTests(unittest.TestCase):
     def test_verify_size_when_head_is_rejected(self):
         self.assertEqual(self.run_cli(["nohead.zip"], "--verify")[0], 0)
         self.assertEqual(self.manifest()["nohead.zip"]["size"], 200)
+
+    def test_temporary_errors_are_retried(self):
+        self.assertEqual(self.run_cli(["flaky.zip"], "--download")[0], 0)
+        self.assertEqual(len(self.server.requests), 3)
+
+    def test_permanent_errors_are_not_retried(self):
+        self.assertEqual(self.run_cli(["missing.zip"], "--download")[0], 1)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_web_page_is_not_saved_as_a_file(self):
+        for args in (["--download"], ["--verify"]):
+            with self.subTest(args=args):
+                code, out = self.run_cli(["webpage.zip"], *args)
+                self.assertEqual(code, 1)
+                self.assertIn("web page", out)
+                self.assertEqual(self.files(), [])
+
+    def test_default_folder_is_named_after_the_input(self):
+        dump = os.path.join(self.tmp, "wyrd.txt")
+        with open(dump, "w") as fh:
+            fh.write(f"http://localhost:{self.server.server_port}/a.zip")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.tmp)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(urldl.main([dump, "--download"]), 0)
+        self.assertEqual(sorted(os.listdir("downloads/wyrd")),
+                         ["a.zip", "manifest.json"])
+
+    def test_by_vendor_subfolders(self):
+        self.run_cli(["a.zip"], "--download", "--by-vendor")
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.out, "localhost", "a.zip")))
 
     def follow(self, paths, *args):
         # The test server's own host plays the shortener. /go/ links are the

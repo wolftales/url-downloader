@@ -10,26 +10,31 @@ no accounts. Copy it anywhere and it works.
 
 ## Quick start
 
-Needs Python 3.9+. On a Mac, copy the text and pipe it straight in:
+Needs Python 3.9+. **From a web page** (macOS), select the part with the links
+or download buttons, copy it, then:
 
 ```bash
-pbpaste | python3 urldl.py -              # - reads stdin; add --download to fetch
+python3 urldl.py --clipboard                                      # list what it found
+python3 urldl.py --clipboard --download --out downloads/my-game   # fetch it
 ```
 
-Or save the text you want to mine as a file (the repo ignores
-`inputs/`, so that's a safe place for it), then:
+`--clipboard` reads the addresses behind links and buttons, which pasting into a
+text file loses. If it finds nothing, save the page from the browser ("Webpage,
+Complete" in Chrome) and use the `.html` file as the input instead.
+
+**From a file** of pasted messages, URLs or a saved page:
 
 ```bash
-mkdir -p inputs                               # not in a fresh clone
-# ...save your pasted text as inputs/dump.txt...
 python3 urldl.py inputs/dump.txt              # list what it found (no network)
-python3 urldl.py inputs/dump.txt --verify     # HEAD-check every link resolves
-python3 urldl.py inputs/dump.txt --download   # fetch into ./downloads/<vendor>/
+python3 urldl.py inputs/dump.txt --verify     # check every link resolves
+python3 urldl.py inputs/dump.txt --download   # fetch into ./downloads/dump/
 ```
+
+Each input gets its own folder and manifest, named after the input file.
 
 Re-running `--download` is idempotent: files already present at the correct
 size are skipped. `--verify` and `--download` also write a JSON manifest to
-`<out>/manifest.json`, replacing the one from any previous run.
+`<out>/manifest.json`, replacing the one from that folder's previous run.
 
 The exit status is 0 on success, 1 if nothing was found or any link failed, and
 2 for bad usage. With `--verify --download`, links that fail the check are not
@@ -39,14 +44,15 @@ downloaded.
 
 | Flag | Meaning |
 |------|---------|
+| `--clipboard` | read what you last copied instead of a file (macOS) |
 | `--list` | print the links found (the default action) |
 | `--verify` | check that every link resolves, without downloading |
 | `--download` | download the files |
 | `--ext zip,pdf,epub` | extensions that count as files (default `zip,pdf`) |
 | `--host dropbox.com` | only keep URLs from matching hosts (default: any) |
 | `--follow HOSTS` | also follow links on these redirecting hosts (bit.ly and other common shorteners are built in) |
-| `--out DIR` | where files land (default `./downloads`) |
-| `--flat` | no per-vendor subfolders |
+| `--out DIR` | folder for the files (default `./downloads/<input name>`, or `clipboard` / `stdin`) |
+| `--by-vendor` | sort files into a subfolder per site |
 | `--force` | re-download even if a same-size file exists |
 | `--workers N` | parallel connections (default 4) |
 | `--manifest PATH` | where to write the JSON manifest (default `<out>/manifest.json`; when listing, only written if given) |
@@ -74,6 +80,10 @@ downloaded.
 - **Signed links expire.** BackerKit download links last about an hour. Expired
   ones are reported as such; copy fresh links and re-run, and files you already
   have are skipped.
+- **Web pages are not files.** If a site answers with a login or error page
+  instead of the zip or PDF, that is a failure and nothing is saved.
+- **Temporary failures are retried** twice: dropped connections, timeouts and
+  busy servers.
 - **Partial downloads are failures.** A file shorter than the server promised is
   discarded and reported, never saved as complete.
 - **Link normalization.** Dropbox share links are rewritten to direct download
@@ -85,12 +95,13 @@ downloaded.
 
 ## Layout
 
-`inputs/` and `downloads/` are local to each machine: a fresh clone has neither,
-so copy them over yourself if you want them on a new computer.
+The contents of `inputs/` and `downloads/` stay on each machine: a fresh clone
+has both folders, but empty. Copy the contents over yourself if you want them on
+a new computer.
 
 - `urldl.py` — the tool
 - `test_urldl.py` — tests; run with `python3 -m unittest` (no network needed)
-- `inputs/` — message dumps and URL lists (gitignored: they contain private
-  backer links)
+- `inputs/` — message dumps, URL lists and saved pages (gitignored, as are
+  `.txt` and `.html` files next to the script: they contain private backer links)
 - `downloads/` — fetched files, manifests, and any per-catalog helper scripts
   (gitignored)

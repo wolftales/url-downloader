@@ -1,8 +1,14 @@
 # Input dumps contain private backer links and discount codes — never commit.
-inputs/
+inputs/*
+!inputs/.gitkeep
+/*.txt
+/*.html
+/*.htm
+/*_files/
 
 # Downloaded content (large, copyrighted) and its generated metadata.
-downloads/
+downloads/*
+!downloads/.gitkeep
 
 # Local Claude Code session settings.
 .claude/

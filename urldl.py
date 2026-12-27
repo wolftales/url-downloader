@@ -21,11 +21,15 @@ Typical use:
     # 2. Verify every link resolves (HEAD requests, no download)
     python3 urldl.py dump.txt --verify
 
-    # 3. Download everything into ./downloads/<vendor>/
+    # 3. Download everything into ./downloads/dump/
     python3 urldl.py dump.txt --download
 
-    # Read from the clipboard instead of a file (macOS)
-    pbpaste | python3 urldl.py -
+    # Use what you just copied from a web page, including the addresses behind
+    # its links and buttons (macOS)
+    python3 urldl.py --clipboard --download --out downloads/my-project
+
+    # Or use a saved web page
+    python3 urldl.py page.html --download
 
     # Widen the extension filter, restrict hosts, change output dir
     python3 urldl.py dump.txt --download --ext zip,pdf,epub --host dropbox.com --out /path/to/dir
@@ -37,16 +41,22 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 
 # ---------------------------------------------------------------------------
 # Parsing
@@ -131,7 +141,7 @@ def trim_url(raw: str) -> str:
     """Drop punctuation that belongs to the surrounding text, not the URL."""
     url = raw
     while url:
-        if url[-1] in ".,;:!?'*]`\u2019\u201d\u2026":
+        if url[-1] in "\\.,;:!?'*]`\u2019\u201d\u2026":
             url = url[:-1]
         elif url[-1] == ")" and url.count(")") > url.count("("):
             url = url[:-1]
@@ -223,6 +233,107 @@ def clean_label(text: str) -> str:
     return text.strip(" \t,;|\"'").lstrip(")]").rstrip(":([").strip()
 
 
+HTML_RE = re.compile(
+    r"^\s*<(?:!doctype|html|head|body|meta)\b|<html[\s>]"
+    r"|</(?:a|button|div|li|p|table|td|tr|ul|body)>", re.I)
+BLOCK_TAGS = frozenset(
+    "address article br button dd div dt form h1 h2 h3 h4 h5 h6 header hr li "
+    "ol option p section table td th title tr ul".split())
+GENERIC_LINK_TEXT = frozenset(
+    ("", "download", "download now", "download file", "click here", "here",
+     "link", "get"))
+
+
+class _LinkText(HTMLParser):
+    """Turn a web page into plain lines of text with the addresses written out,
+    including ones kept in button attributes or embedded script data."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.base = ""
+        self.href = ""
+        self.link_start = 0
+        self.in_script = False
+
+    def _emit_urls(self, value: str) -> None:
+        value = value.replace("\\/", "/").replace("\\u0026", "&")
+        for m in URL_RE.finditer(value):
+            self.out.append(f"\n{m.group(0)}\n")
+
+    def _end_link(self) -> None:
+        if not self.href:
+            return
+        text = " ".join("".join(self.out[self.link_start:]).split())
+        del self.out[self.link_start:]
+        # "download" says nothing; let the title before it be the label.
+        label = "" if text.lower() in GENERIC_LINK_TEXT else text
+        self.out.append(f"\n{label} <{self.href}>\n")
+        self.href = ""
+
+    def handle_starttag(self, tag, attrs) -> None:
+        if tag.startswith(("http:", "https:")):  # plain text: <https://...>
+            self.out.append(self.get_starttag_text() or "")
+            return
+        if tag in BLOCK_TAGS and not self.href:
+            self.out.append("\n")
+        self.in_script = tag == "script"
+        for name, value in attrs:
+            if not value or name in ("src", "srcset", "poster"):
+                continue  # page graphics, not downloads
+            if tag == "base" and name == "href":
+                self.base = value
+            elif tag == "a" and name == "href":
+                self._end_link()
+                try:
+                    href = urllib.parse.urljoin(self.base, value.strip())
+                except ValueError:
+                    continue
+                if href.lower().startswith(("http://", "https://")):
+                    self.href = href.replace(" ", "%20")
+                    self.link_start = len(self.out)
+            elif tag != "link":
+                if name in ("action", "formaction") or name.startswith("data-"):
+                    if value.startswith("/") and self.base:
+                        value = urllib.parse.urljoin(self.base, value)
+                if self.href:  # keep it out of the link's own text
+                    text, self.out = self.out, []
+                    self._emit_urls(value)
+                    extra, self.out = self.out, text
+                    self.out[self.link_start:self.link_start] = extra
+                    self.link_start += len(extra)
+                else:
+                    self._emit_urls(value)
+
+    def handle_endtag(self, tag) -> None:
+        if tag == "a":
+            self._end_link()
+        elif tag == "script":
+            self.in_script = False
+        elif tag in BLOCK_TAGS and not self.href:
+            self.out.append("\n")
+
+    def handle_comment(self, data) -> None:
+        # Browsers note the address a saved page came from.
+        m = re.match(r"\s*saved from url=\(\d+\)(\S+)", data)
+        if m and not self.base:
+            self.base = m.group(1)
+
+    def handle_data(self, data) -> None:
+        if self.in_script:
+            self._emit_urls(data)
+        else:
+            self.out.append(data)
+
+
+def html_to_text(html: str) -> str:
+    parser = _LinkText()
+    parser.feed(html)
+    parser.close()
+    parser._end_link()
+    return "".join(parser.out)
+
+
 def scan_text(text: str, exts: tuple[str, ...],
               follow: tuple[str, ...] = SHORTENERS) -> tuple[list[Link], list[Link]]:
     """Return (file links, short links) found in text, in order."""
@@ -289,6 +400,8 @@ def drop_superseded(found: list[Link]) -> list[Link]:
         file_id = (host_of(link.url), urllib.parse.urlsplit(link.url).path,
                    link.filename)
         prev = by_file.get(file_id)
+        if prev and prev.url == link.url and prev.msg_date == link.msg_date:
+            continue  # exact repeat: the first mention has the best label
         if prev is None or _newer(link, prev):
             by_file[file_id] = link
 
@@ -319,12 +432,12 @@ def _newer(a: Link, b: Link) -> bool:
     return a.line_no > b.line_no
 
 
-def dedupe_filenames(links: list[Link], flat: bool) -> None:
+def dedupe_filenames(links: list[Link], by_vendor: bool) -> None:
     """Different URLs can yield the same filename; suffix -2, -3, ... rather
     than silently overwriting each other on download."""
-    taken: set[tuple[str, str]] = set()
+    taken = {("", "manifest.json")}  # never overwrite our own manifest
     for link in sorted(links, key=lambda l: l.line_no):
-        folder = "" if flat else link.vendor.lower()
+        folder = link.vendor.lower() if by_vendor else ""
         root, ext = os.path.splitext(link.filename)
         name, n = link.filename, 1
         while (folder, name.lower()) in taken:
@@ -339,6 +452,55 @@ def dedupe_filenames(links: list[Link], flat: bool) -> None:
 # ---------------------------------------------------------------------------
 
 UA = "Mozilla/5.0 (urldl; +stdlib urllib)"
+
+
+RETRY_DELAYS = (1, 4)  # seconds to wait before the 2nd and 3rd attempts
+
+
+class BadLink(Exception):
+    """The link itself is the problem; trying again won't help."""
+
+
+class IncompleteDownload(Exception):
+    pass
+
+
+def is_transient(e: Exception) -> bool:
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(e, urllib.error.URLError):
+        return not isinstance(e.reason, ssl.SSLCertVerificationError)
+    return isinstance(e, (IncompleteDownload, ConnectionError, TimeoutError,
+                          socket.timeout, http.client.HTTPException))
+
+
+def with_retries(fn):
+    for delay in RETRY_DELAYS:
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - re-raised unless transient
+            if not is_transient(e):
+                raise
+        time.sleep(delay)
+    return fn()
+
+
+def describe(e: Exception) -> str:
+    return str(e) if isinstance(e, (BadLink, IncompleteDownload)) \
+        else f"{type(e).__name__}: {e}"
+
+
+def is_web_page(first: bytes, content_type: str) -> bool:
+    start = first.lstrip(b"\xef\xbb\xbf \t\r\n")[:64].lower()
+    return start.startswith((b"<!doctype html", b"<html")) or (
+        start.startswith(b"<") and content_type == "text/html")
+
+
+def expects_web_page(link: Link) -> bool:
+    return link.filename.lower().endswith((".html", ".htm", ".xhtml"))
+
+
+WEB_PAGE = "got a web page instead of the file (removed, or needs a login?)"
 
 
 def _open(url: str, method: str = "GET", extra: dict | None = None):
@@ -378,9 +540,11 @@ def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
     try:
         for _ in range(MAX_REDIRECTS):
             try:
-                target, attachment = _next_hop(url, "HEAD")
+                target, attachment = with_retries(
+                    lambda: _next_hop(url, "HEAD"))
             except urllib.error.HTTPError:  # some servers only answer GET
-                target, attachment = _next_hop(url, "GET")
+                target, attachment = with_retries(
+                    lambda: _next_hop(url, "GET"))
             if target is None:
                 name = safe_name(attachment)
                 if name.lower().endswith(exts):
@@ -397,7 +561,7 @@ def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
         raise OSError("too many redirects")
     except Exception as e:  # noqa: BLE001 - report, don't crash the batch
         link.ok = False
-        link.status = f"{type(e).__name__}: {e}"
+        link.status = describe(e)
     return link
 
 
@@ -425,7 +589,7 @@ def follow_all(shorts: list[Link], exts: tuple[str, ...],
 def check_expiry(url: str) -> None:
     expires = expiry_of(url)
     if expires and expires <= datetime.now(timezone.utc):
-        raise OSError(f"link expired {expires.astimezone():%Y-%m-%d %H:%M}; "
+        raise BadLink(f"link expired {expires.astimezone():%Y-%m-%d %H:%M}; "
                       "copy a fresh one from the site")
 
 
@@ -439,24 +603,29 @@ def content_length(resp) -> int | None:
 
 
 def verify(link: Link) -> Link:
-    try:
+    def attempt() -> None:
         check_expiry(link.url)
         # Prefer HEAD; fall back to a 1-byte GET if the server rejects it.
         try:
             resp = _open(link.url, method="HEAD")
         except urllib.error.HTTPError as e:
-            if e.code in (403, 405, 501):
-                resp = _open(link.url, method="GET", extra={"Range": "bytes=0-0"})
-            else:
+            if e.code not in (403, 405, 501):
                 raise
+            resp = _open(link.url, extra={"Range": "bytes=0-0"})
         with resp:
-            link.ok = 200 <= resp.status < 400
+            if (resp.headers.get_content_type() == "text/html"
+                    and not expects_web_page(link)):
+                raise BadLink(WEB_PAGE)
             link.status = str(resp.status)
             link.size = content_length(resp)
             link.last_modified = resp.headers.get("Last-Modified", "")
+
+    try:
+        with_retries(attempt)
+        link.ok = True
     except Exception as e:  # noqa: BLE001 - report, don't crash the batch
         link.ok = False
-        link.status = f"{type(e).__name__}: {e}"
+        link.status = describe(e)
     return link
 
 
@@ -471,37 +640,46 @@ def human(n: int | None) -> str:
     return f"{size:.1f}GB"
 
 
-def download(link: Link, out_dir: str, flat: bool, force: bool) -> Link:
-    subdir = out_dir if flat else os.path.join(out_dir, link.vendor)
-    dest = os.path.join(subdir, link.filename)
+def download(link: Link, folder: str, force: bool) -> Link:
+    dest = os.path.join(folder, link.filename)
     tmp = dest + ".part"
 
-    try:
+    def attempt() -> None:
         check_expiry(link.url)
-        os.makedirs(subdir, exist_ok=True)
         with _open(link.url) as resp:
             total = content_length(resp)
             link.last_modified = resp.headers.get("Last-Modified", "")
+            first = resp.read(1 << 16)
+            if (is_web_page(first, resp.headers.get_content_type())
+                    and not expects_web_page(link)):
+                raise BadLink(WEB_PAGE)
             if (not force and total is not None and os.path.exists(dest)
                     and os.path.getsize(dest) == total):
-                link.ok, link.size = True, total
+                link.size = total
                 link.status = f"skip (exists, {human(total)})"
-                return link
+                return
             try:
                 with open(tmp, "wb") as out:
+                    out.write(first)
                     shutil.copyfileobj(resp, out, 1 << 16)
                 size = os.path.getsize(tmp)
                 if total is not None and size != total:
-                    raise OSError(f"incomplete download: got {size} of {total} bytes")
+                    raise IncompleteDownload(
+                        f"incomplete download: got {size} of {total} bytes")
                 os.replace(tmp, dest)
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
-        link.ok, link.size = True, size
+        link.size = size
         link.status = f"ok ({human(size)})"
+
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with_retries(attempt)
+        link.ok = True
     except Exception as e:  # noqa: BLE001 - report, don't crash the batch
         link.ok = False
-        link.status = f"FAIL {type(e).__name__}: {e}"
+        link.status = f"FAIL {describe(e)}"
     return link
 
 
@@ -547,6 +725,30 @@ def split_csv(value: str) -> tuple[str, ...]:
     return tuple(v.strip().lower() for v in value.split(",") if v.strip())
 
 
+def read_clipboard() -> str:
+    """The clipboard's web page version if it has one, since the plain text
+    version leaves out link addresses. macOS only."""
+    if sys.platform != "darwin":
+        raise OSError(0, "--clipboard only works on macOS")
+    res = subprocess.run(
+        ["osascript", "-e", "the clipboard as \u00abclass HTML\u00bb"],
+        capture_output=True)
+    m = re.search(rb"HTML([0-9A-Fa-f]+)", res.stdout)
+    data = bytes.fromhex(m.group(1).decode()) if m else subprocess.run(
+        ["pbpaste"], capture_output=True).stdout
+    return data.decode("utf-8", errors="replace")
+
+
+def explain_nothing_found(text: str) -> None:
+    print("No downloadable file links found.", file=sys.stderr)
+    buttons = len(re.findall(r"^\s*download\s*$", text, re.I | re.M))
+    if buttons and not URL_RE.search(text):
+        print(f"There are {buttons} \"download\" button(s) here but no addresses: "
+              "copying as plain text drops them.\nCopy that part of the page "
+              "again and use --clipboard, or save the page from the browser and "
+              "use the .html file.", file=sys.stderr)
+
+
 def read_input(path: str) -> str:
     if path == "-":
         return sys.stdin.buffer.read().decode("utf-8", errors="replace")
@@ -557,8 +759,11 @@ def read_input(path: str) -> str:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("input", help="path to the message dump / URL list text file, "
-                                 "or - to read stdin")
+    p.add_argument("input", nargs="?", help="message dump, URL list or saved web "
+                                             "page, or - to read stdin")
+    p.add_argument("--clipboard", action="store_true",
+                   help="read what you last copied, including the addresses "
+                        "behind links and buttons (macOS)")
     p.add_argument("--ext", default=DEFAULT_EXTS,
                    help="comma-separated extensions that count as downloadable "
                         f"files (default: {DEFAULT_EXTS})")
@@ -574,10 +779,10 @@ def main(argv=None) -> int:
     p.add_argument("--verify", action="store_true",
                    help="check every link resolves (HEAD, no download)")
     p.add_argument("--download", action="store_true", help="download the files")
-    p.add_argument("--out", default="downloads",
-                   help="output directory (default: ./downloads)")
-    p.add_argument("--flat", action="store_true",
-                   help="do not create per-vendor subfolders")
+    p.add_argument("--out", default=None,
+                   help="folder for the files (default: ./downloads/<input name>)")
+    p.add_argument("--by-vendor", action="store_true",
+                   help="sort files into a subfolder per site")
     p.add_argument("--force", action="store_true",
                    help="re-download even if a same-size file already exists")
     p.add_argument("--workers", type=positive_int, default=4,
@@ -586,12 +791,21 @@ def main(argv=None) -> int:
                    help="write a JSON manifest here (default: <out>/manifest.json "
                         "when downloading/verifying)")
     args = p.parse_args(argv)
+    if bool(args.input) == args.clipboard:
+        p.error("give either an input file or --clipboard")
 
+    source = "clipboard" if args.clipboard else args.input
     try:
-        text = read_input(args.input)
+        text = read_clipboard() if args.clipboard else read_input(args.input)
     except OSError as e:
-        print(f"error: cannot read {args.input}: {e.strerror}", file=sys.stderr)
+        print(f"error: cannot read {source}: {e.strerror}", file=sys.stderr)
         return 2
+    if HTML_RE.search(text):
+        text = html_to_text(text)
+    if args.out is None:
+        name = "stdin" if source == "-" else \
+            os.path.splitext(os.path.basename(source))[0]
+        args.out = os.path.join("downloads", name)
 
     exts = tuple("." + e.lstrip(".") for e in split_csv(args.ext))
     online = args.verify or args.download
@@ -607,9 +821,9 @@ def main(argv=None) -> int:
 
     links = select_links(files, split_csv(args.host))
     if not links:
-        print("No downloadable file links found.", file=sys.stderr)
+        explain_nothing_found(text)
         return 1
-    dedupe_filenames(links, args.flat)
+    dedupe_filenames(links, args.by_vendor)
 
     # Default action is --list if nothing else specified.
     if not online:
@@ -635,7 +849,10 @@ def main(argv=None) -> int:
     if args.download:
         # ok is None unless --verify ran; only skip links known to be bad.
         todo = [l for l in links if l.ok is not False]
-        run_pool(lambda l: download(l, args.out, args.flat, args.force),
+        def folder(l: Link) -> str:
+            return os.path.join(args.out, l.vendor) if args.by_vendor else args.out
+
+        run_pool(lambda l: download(l, folder(l), args.force),
                  todo, args.workers, "download")
         for l in todo:
             print(f"{l.status:<28} {l.filename}")
