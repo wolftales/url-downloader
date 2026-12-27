@@ -33,7 +33,7 @@ python3 urldl.py inputs/dump.txt --download   # fetch into ./downloads/dump/
 Each input gets its own folder and manifest, named after the input file.
 
 Re-running `--download` is idempotent: files already present at the correct
-size are skipped. `--verify` and `--download` also write a JSON manifest to
+size are skipped, unless they turn out to be damaged. `--verify` and `--download` also write a JSON manifest to
 `<out>/manifest.json`, replacing the one from that folder's previous run.
 
 The exit status is 0 on success, 1 if nothing was found or any link failed, and
@@ -84,6 +84,10 @@ downloaded.
   instead of the zip or PDF, that is a failure and nothing is saved.
 - **Temporary failures are retried** twice: dropped connections, timeouts and
   busy servers.
+- **Zips and PDFs are checked before they are saved.** Every file inside a zip
+  (also `.epub` and `.cbz`) is tested, and a PDF must have its start and end.
+  Damaged ones are retried, then discarded and reported. Password-protected zips
+  and other file types can't be checked this way.
 - **Partial downloads are failures.** A file shorter than the server promised is
   discarded and reported, never saved as complete.
 - **Link normalization.** Dropbox share links are rewritten to direct download

@@ -54,6 +54,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -465,6 +467,43 @@ class IncompleteDownload(Exception):
     pass
 
 
+class DamagedFile(IncompleteDownload):
+    pass
+
+
+def check_contents(path: str, filename: str) -> None:
+    """Raise DamagedFile if a zip or PDF is corrupt or cut off. Other types are
+    not checked."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in (".zip", ".epub", ".cbz"):
+        try:
+            with zipfile.ZipFile(path) as z:
+                bad = z.testzip()  # reads every member and checks its CRC
+        except (RuntimeError, NotImplementedError):
+            return  # password-protected or unusual compression: can't test
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            raise DamagedFile(f"damaged zip: {e}") from e
+        if bad:
+            raise DamagedFile(f"damaged zip: bad data in {bad}")
+    elif ext == ".pdf":
+        with open(path, "rb") as fh:
+            head = fh.read(1024)
+            fh.seek(max(0, os.path.getsize(path) - 4096))
+            tail = fh.read()
+        if b"%PDF-" not in head:
+            raise DamagedFile("damaged PDF: no PDF header")
+        if b"%%EOF" not in tail:
+            raise DamagedFile("damaged PDF: the end is missing")
+
+
+def is_intact(path: str, filename: str) -> bool:
+    try:
+        check_contents(path, filename)
+    except DamagedFile:
+        return False
+    return True
+
+
 def is_transient(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
         return e.code in (408, 429, 500, 502, 503, 504)
@@ -654,7 +693,8 @@ def download(link: Link, folder: str, force: bool) -> Link:
                     and not expects_web_page(link)):
                 raise BadLink(WEB_PAGE)
             if (not force and total is not None and os.path.exists(dest)
-                    and os.path.getsize(dest) == total):
+                    and os.path.getsize(dest) == total
+                    and is_intact(dest, link.filename)):
                 link.size = total
                 link.status = f"skip (exists, {human(total)})"
                 return
@@ -666,6 +706,7 @@ def download(link: Link, folder: str, force: bool) -> Link:
                 if total is not None and size != total:
                     raise IncompleteDownload(
                         f"incomplete download: got {size} of {total} bytes")
+                check_contents(tmp, link.filename)
                 os.replace(tmp, dest)
             finally:
                 if os.path.exists(tmp):

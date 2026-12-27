@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest import mock
 
 import urldl
@@ -199,8 +200,16 @@ class WebPageInputTests(unittest.TestCase):
         self.assertIn("2 \"download\" button(s)", err.getvalue())
 
 
+def make_zip():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:  # stored, so CONTENT is visible
+        z.writestr("a.txt", b"CONTENT" * 20)
+    return buf.getvalue()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
-    BODY = b"x" * 200
+    BODY = make_zip()
+    PDF = b"%PDF-1.7\n" + b"x" * 200 + b"\n%%EOF\n"
 
     def log_message(self, *args):
         pass
@@ -226,7 +235,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if "flaky" in self.path and len(self.server.requests) < 3:
             self.send_error(503)
             return
-        body, length = self.BODY, len(self.BODY)
+        body = self.PDF if ".pdf" in self.path else self.BODY
+        if "damaged" in self.path:
+            body = body.replace(b"CONTENT", b"CONTEXT", 1)
+        if "cutoff" in self.path:
+            body = body[:-50]
+        length = len(body)
         if self.headers.get("Range"):
             self.send_response(206)
             self.send_header("Content-Range", f"bytes 0-0/{length}")
@@ -319,7 +333,8 @@ class CommandTests(unittest.TestCase):
 
     def test_verify_size_when_head_is_rejected(self):
         self.assertEqual(self.run_cli(["nohead.zip"], "--verify")[0], 0)
-        self.assertEqual(self.manifest()["nohead.zip"]["size"], 200)
+        self.assertEqual(self.manifest()["nohead.zip"]["size"],
+                         len(Handler.BODY))
 
     def test_temporary_errors_are_retried(self):
         self.assertEqual(self.run_cli(["flaky.zip"], "--download")[0], 0)
@@ -336,6 +351,31 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("web page", out)
                 self.assertEqual(self.files(), [])
+
+    def test_damaged_files_are_retried_then_discarded(self):
+        for name in ("damaged.zip", "cutoff.zip", "cutoff.pdf"):
+            with self.subTest(name=name):
+                self.server.requests.clear()
+                code, out = self.run_cli([name], "--download")
+                self.assertEqual(code, 1)
+                self.assertIn("damaged", out.replace(name, ""))
+                self.assertEqual(len(self.server.requests), 3)
+                self.assertEqual(self.files(), [])
+
+    def test_good_pdf_is_saved(self):
+        self.assertEqual(self.run_cli(["a.pdf"], "--download")[0], 0)
+        self.assertEqual(self.files(), ["a.pdf"])
+
+    def test_damaged_file_on_disk_is_replaced(self):
+        self.run_cli(["a.zip"], "--download")
+        path = os.path.join(self.out, "a.zip")
+        with open(path, "wb") as fh:
+            fh.write(Handler.BODY.replace(b"CONTENT", b"CONTEXT", 1))
+        code, out = self.run_cli(["a.zip"], "--download")
+        self.assertEqual(code, 0)
+        self.assertNotIn("skip", out)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), Handler.BODY)
 
     def test_default_folder_is_named_after_the_input(self):
         dump = os.path.join(self.tmp, "wyrd.txt")
