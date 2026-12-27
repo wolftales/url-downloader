@@ -184,7 +184,7 @@ class ShortLinkScanTests(unittest.TestCase):
         self.assertIn("song.mp3", link.status)
         link = self.lookup("https://drive.google.com/drive/folders/A", {})
         self.assertIs(link.ok, False)
-        self.assertIn("folders", link.status)
+        self.assertIn("Google Drive folder", link.status)
 
     def test_expiry(self):
         url = "https://x.com/a.zip?X-Amz-Date=20261108T040000Z&X-Amz-Expires=3600"

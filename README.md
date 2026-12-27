@@ -80,8 +80,8 @@ downloaded.
   the host: `--follow links.example.com`.
 - **Google Drive and Dropbox.** Shared Drive files and Dropbox files work
   directly; a Dropbox folder arrives as one zip. Their names are looked up like
-  short links. Not supported: Drive folders (open one and copy the links inside;
-  the tool tells you), Google Docs/Sheets, and anything that needs a login.
+  short links. Not supported: Drive folders (the tool tells you to open it in
+  your browser, click the folder name and choose Download), Google Docs/Sheets, and anything that needs a login.
 - **Interrupted downloads resume**, in the same run or a later one, if the server
   supports it and the file hasn't changed. The unfinished part is kept as
   `name.part` next to a small `name.part.json`; both go away when it completes.

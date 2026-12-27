@@ -653,8 +653,8 @@ def follow_link(link: Link, exts: tuple[str, ...]) -> Link:
     try:
         for _ in range(MAX_REDIRECTS):
             if is_drive_folder(url):
-                raise BadLink("Google Drive folders aren't supported; open it "
-                              "and copy the links of the files inside")
+                raise BadLink("this is a Google Drive folder; open it in your "
+                              "browser, click the folder name and choose Download")
             if not cloud and is_cloud_link(url):
                 cloud = url
             try:
